@@ -5,6 +5,8 @@
 // estavam. Mudanças desta revisão são de infraestrutura: segurança,
 // robustez, LGPD, e agora controle de custo (opt-in).
 // Modelo configurável por GEMINI_MODEL (padrão: gemini-3.1-flash-lite).
+// 05/12/2026: prompt passa a definir cartorio_nome e comarca_uf (antes a
+// comarca vinha vazia e o price.js recusava pelo motivo (d)).
 
 import { neon } from "@neondatabase/serverless";
 
@@ -70,6 +72,8 @@ CAMPOS DE IDENTIFICAÇÃO — regras obrigatórias:
 - numero_matricula: o número do campo "matrícula" no cabeçalho ou na abertura da matrícula (ex.: "216.431"), como está no documento. NUNCA use o CNM (Código Nacional de Matrícula, no formato 000000.0.0000000-00): ele vai somente no campo cnm.
 - endereco_completo: monte a partir da descrição do imóvel (bloco "IMÓVEL" e averbações de endereço), com tudo o que existir no documento: tipo e número da unidade (ex.: "Apartamento 904"), bloco ou torre, logradouro, número do prédio, bairro ou subdistrito e cidade/UF. Exemplo: "Rua Antonio do Campo, nº 883, Apartamento 904, Torre C, Santo Amaro, São Paulo/SP". O número da unidade e o bloco/torre são obrigatórios quando constarem na matrícula. Só use null se o documento não trouxer logradouro.
 - proprietario_atual_documento: CPF ou CNPJ do proprietário ATUAL. Se o ato que o torna proprietário disser apenas "já qualificado(a)", procure a qualificação dele em atos anteriores (por exemplo, no registro da alienação fiduciária, onde a Caixa Econômica Federal aparece com o CNPJ) e copie o número exatamente como escrito. Só use null se o número não aparecer em nenhum ponto do documento.
+- cartorio_nome: nome do cartório como está no cabeçalho ou no carimbo (ex.: "14º Oficial de Registro de Imóveis de São Paulo").
+- comarca_uf: cidade da comarca e UF no formato "Cidade/UF" (ex.: "São Paulo/SP"). Tire do cabeçalho do cartório ("Comarca de São Paulo", "Registro de Imóveis de São Paulo"). Se o documento disser "nesta Capital" e o cartório for de São Paulo, use "São Paulo/SP". Só use null se nenhum trecho do documento indicar a comarca.
 
 CARACTERÍSTICAS DA UNIDADE — preencha SOMENTE com o que estiver escrito na matrícula. Se não estiver escrito, use null. Nunca deduza por padrão de mercado ou pelo tipo do imóvel.
 
