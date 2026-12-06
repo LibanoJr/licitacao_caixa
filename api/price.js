@@ -44,7 +44,7 @@ const sql = CONNECTION_STRING ? neon(CONNECTION_STRING) : null;
 // Isso é o que possibilita rastrear qual versão gerou qual precificação,
 // exigência explícita do item 20.14 ("controle de versão e de vigência").
 const METADADOS_MODELO = {
-  versao: "1.1.2-baseline",
+  versao: "1.1.3-baseline",
   tipo_modelo: "baseline_deterministico_referencia_regional",
   data_atualizacao: "2026-10-02",
   descricao: "Tabela de referência de preço/m² por região + ajustes percentuais fixos. Não é modelo estatístico treinado (ver Relatório do Modelo, Seção 3.1).",
@@ -53,6 +53,7 @@ const METADADOS_MODELO = {
     { versao: "1.1.0-baseline", data: "2026-10-02", mudanca: "São Paulo/SP (capital) com preço/m² por bairro; correção de leitura de área com separador de milhar; motivos de revisão explícitos." },
     { versao: "1.1.1-baseline", data: "2026-10-02", mudanca: "Definição explícita de cada tipo de área na extração; área construída para casas; área do terreno nunca usada como base." },
     { versao: "1.1.2-baseline", data: "2026-11-09", mudanca: "Registro de usuário, commit, ambiente, versão do Node e campos novos da extração em cada precificação; nenhuma precificação é emitida sem registro no banco." },
+    { versao: "1.1.3-baseline", data: "2026-12-05", mudanca: "Cidade pelo final do endereço quando a comarca não é identificada (com revisão manual); revisão manual quando a estimativa diverge do valor de consolidação da matrícula. Fórmula de preço inalterada." },
   ],
 };
 
@@ -472,8 +473,51 @@ function identificarRegiao(enderecoCompleto, cidade) {
   return null;
 }
 
+// (1.1.3) Cidade pelo FIM do endereço ("..., Saúde, São Paulo/SP"). Só o
+// último trecho, e só se vier com UF, porque logradouros como "Rua São
+// Paulo" ou "Av. Brasília" existem em outras cidades. Usado apenas quando
+// a comarca não identificou a cidade, e sempre manda pra revisão manual.
+function cidadeDoEndereco(enderecoCompleto) {
+  const partes = String(enderecoCompleto || "").split(",").map((p) => p.trim()).filter(Boolean);
+  const ultimo = partes[partes.length - 1] || "";
+  if (!/[\/\-]\s*[A-Za-z]{2}\s*$/.test(ultimo)) return null; // exige "Cidade/UF" ou "Cidade - UF"
+  return identificarCidade(ultimo);
+}
+
+// (1.1.3) Valor em reais vindo da extração ("R$220.205,00", "220.205", "220205.00").
+function parseValorBR(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : null;
+  const t = String(v).replace(/[^\d,.]/g, "");
+  if (!t) return null;
+  let n;
+  if (t.includes(",")) n = Number(t.replace(/\./g, "").replace(",", "."));
+  else if (/^\d+\.\d{2}$/.test(t)) n = Number(t);
+  else n = Number(t.replace(/\./g, ""));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// (1.1.3) Desvio máximo aceito entre a estimativa e o valor de
+// consolidação registrado na matrícula antes de mandar pra revisão
+// manual. Ajustável na Vercel (ex: 0.4 = 40%), sem mexer no código.
+const LIMITE_DIVERGENCIA_CONSOLIDACAO = Number(process.env.LIMITE_DIVERGENCIA_CONSOLIDACAO) || 0.4;
+
+function valorConsolidacao(dados) {
+  const lista = Array.isArray(dados.valores_mencionados) ? dados.valores_mencionados : [];
+  const valores = lista
+    .filter((v) => normalizar(v && v.tipo).includes("consolid"))
+    .map((v) => parseValorBR(v.valor))
+    .filter((n) => n !== null);
+  return valores.length ? valores[valores.length - 1] : null; // o mais recente
+}
+
 function obterPrecoM2(dadosExtraidos) {
-  const cidade = identificarCidade(dadosExtraidos.comarca_uf);
+  let cidade = identificarCidade(dadosExtraidos.comarca_uf);
+  let origemCidade = cidade ? "comarca" : null;
+  if (!cidade) {
+    cidade = cidadeDoEndereco(dadosExtraidos.endereco_completo);
+    if (cidade) origemCidade = "endereco";
+  }
 
   if (!cidade || !PRECO_M2_POR_CIDADE[cidade]) {
     // Cidade não configurada ainda — não travamos o cálculo, mas
@@ -483,6 +527,7 @@ function obterPrecoM2(dadosExtraidos) {
       fonte: "cidade_nao_configurada",
       regiao: null,
       cidade: cidade || "nao_identificada",
+      origemCidade,
     };
   }
 
@@ -496,6 +541,7 @@ function obterPrecoM2(dadosExtraidos) {
     amostraN: infoRegiao && Number.isFinite(infoRegiao.n) ? infoRegiao.n : null,
     regiao: infoRegiao ? regiao : null,
     cidade,
+    origemCidade,
   };
 }
 
@@ -929,6 +975,19 @@ export default async function handler(req, res) {
     if (dados.area_trecho_fonte) detalhesTrecho = String(dados.area_trecho_fonte).slice(0, 200);
     if (elegibilidade !== null && !elegibilidade.dentro_do_criterio) motivosRevisao.push("Fora do critério de elegibilidade da cidade: " + elegibilidade.motivos_fora_do_criterio.join("; ") + ".");
 
+    // (1.1.3) Cidade achada pelo endereço, não pela comarca
+    if (calculo.origemCidade === "endereco") motivosRevisao.push("Comarca não identificada na extração — cidade obtida pelo final do endereço; conferir na matrícula.");
+
+    // (1.1.3) Estimativa muito longe do valor de consolidação da matrícula
+    const refConsolidacao = valorConsolidacao(dados);
+    if (refConsolidacao) {
+      const desvio = (valorEstimado - refConsolidacao) / refConsolidacao;
+      if (Math.abs(desvio) > LIMITE_DIVERGENCIA_CONSOLIDACAO) {
+        const brl = (n) => n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+        motivosRevisao.push(`Valor estimado (${brl(valorEstimado)}) ${Math.round(Math.abs(desvio) * 100)}% ${desvio > 0 ? "acima" : "abaixo"} do valor de consolidação registrado na matrícula (${brl(refConsolidacao)}); limite de ${Math.round(LIMITE_DIVERGENCIA_CONSOLIDACAO * 100)}%.`);
+      }
+    }
+
     const precisaRevisaoManual = motivosRevisao.length > 0;
 
     const tempoPrecificacaoMs = Date.now() - inicioPrecificacao;
@@ -951,6 +1010,8 @@ export default async function handler(req, res) {
           terreno: areaTerreno, comum: interpretarArea(dados.area_comum_m2).valor,
         },
         cidade_identificada: cidade,
+        origem_cidade: calculo.origemCidade,
+        valor_consolidacao_matricula: refConsolidacao,
         endereco_original: dados.endereco_completo || null,
         regiao_identificada: regiao || "não reconhecida (endereço não bateu com padrões conhecidos)",
         preco_m2_utilizado: precoM2,
