@@ -1,12 +1,12 @@
 // api/extract.js
 // Extração de dados de Certidão de Inteiro Teor via Gemini — CR 12/2026 CAIXA (GEHPA)
 //
-// SYSTEM_PROMPT e RESPONSE_SCHEMA são a parte de domínio — mantidos como
-// estavam. Mudanças desta revisão são de infraestrutura: segurança,
-// robustez, LGPD, e agora controle de custo (opt-in).
 // Modelo configurável por GEMINI_MODEL (padrão: gemini-3.1-flash-lite).
 // 05/12/2026: prompt passa a definir cartorio_nome e comarca_uf (antes a
 // comarca vinha vazia e o price.js recusava pelo motivo (d)).
+// 10/12/2026: área comum total não é mais descartada quando a garagem vem
+// separada; comarca, endereço e área privativa obrigatórios no schema;
+// conteúdo da matrícula não vai mais para os logs (LGPD).
 
 import { neon } from "@neondatabase/serverless";
 
@@ -24,8 +24,7 @@ const sql = CONNECTION_STRING ? neon(CONNECTION_STRING) : null;
 
 // Limite diário de chamadas ao Gemini — OPCIONAL. Se a variável de
 // ambiente LIMITE_DIARIO_GEMINI não for configurada na Vercel, este
-// bloco fica completamente inativo e o comportamento é IDÊNTICO ao de
-// antes (sem limite, sem checagem, sem mudança de fluxo).
+// bloco fica completamente inativo (sem limite, sem checagem).
 const LIMITE_DIARIO_GEMINI = process.env.LIMITE_DIARIO_GEMINI
   ? Number(process.env.LIMITE_DIARIO_GEMINI)
   : null;
@@ -150,7 +149,10 @@ const RESPONSE_SCHEMA = {
     alertas: { type: "ARRAY", items: { type: "STRING" } },
     confianca_extracao: { type: "STRING", enum: ["alta", "media", "baixa"] }
   },
-  required: ["numero_matricula", "tipo_imovel", "imovel_pertence_caixa", "confianca_extracao"]
+  required: [
+    "numero_matricula", "tipo_imovel", "comarca_uf", "endereco_completo",
+    "area_privativa_m2", "imovel_pertence_caixa", "confianca_extracao"
+  ]
 };
 
 async function callGeminiWithRetry(url, body, headers, maxRetries = 2) {
@@ -236,7 +238,7 @@ export default async function handler(req, res) {
   }
 
   // Só bloqueia se LIMITE_DIARIO_GEMINI estiver configurado — sem essa
-  // env var, este trecho não muda nada do comportamento atual.
+  // env var, este trecho não muda nada.
   const { bloqueado, totalHoje } = await verificarLimiteDiario();
   if (bloqueado) {
     return res.status(429).json({
@@ -274,7 +276,7 @@ export default async function handler(req, res) {
     await registrarChamadaGemini(response.ok);
 
     if (response.status === 429) {
-      return res.status(429).json({ error: 'Limite de requisições do Gemini (tier gratuito) atingido. Aguarde cerca de 1 minuto e tente novamente.' });
+      return res.status(429).json({ error: 'Limite de requisições do Gemini atingido. Aguarde cerca de 1 minuto e tente novamente.' });
     }
     if (response.status === 500 || response.status === 503) {
       return res.status(502).json({ error: 'API do Gemini instável no momento. Tente novamente em alguns segundos.' });
@@ -301,11 +303,12 @@ export default async function handler(req, res) {
     try {
       parsed = JSON.parse(jsonStr);
     } catch (e) {
-      console.error("Resposta da IA não veio em JSON válido:", jsonStr.slice(0, 500));
-      return res.status(502).json({ error: "Resposta da IA não veio em JSON válido. Verifique os logs do servidor para detalhes." });
+      // Sem conteúdo da matrícula no log (LGPD): só o motivo e o tamanho
+      console.error("Resposta da IA não veio em JSON válido. finishReason:", candidate.finishReason, "| caracteres:", jsonStr.length);
+      return res.status(502).json({ error: "Resposta da IA não veio em JSON válido. Tente novamente; se repetir, verifique os logs do servidor." });
     }
 
-        // Validações determinísticas pós-extração (extração v1.1.3)
+    // Validações determinísticas pós-extração (extração v1.1.3)
     const numBR = (v) => {
       if (v == null) return null;
       const t = String(v).replace(/[^\d,.\-]/g, '');
@@ -320,6 +323,7 @@ export default async function handler(req, res) {
       parsed.alertas.push('Número lido como matrícula era o CNM; número da matrícula não identificado. Revisão manual.');
       parsed.confianca_extracao = 'baixa';
     }
+
     // Áreas: total recalculado a partir dos componentes (extração v1.2.0)
     const decs = (v) => { const m = String(v ?? '').match(/,(\d+)/); return m ? m[1].length : 0; };
     const fmtBR = (n, d) => n.toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -330,8 +334,20 @@ export default async function handler(req, res) {
     const comTot = numBR(parsed.area_comum_m2);
     const decl = numBR(parsed.area_total_declarada_m2);
     const edif = numBR(parsed.area_total_edificada_m2);
-    const temPartes = cob != null || desc != null || vaga != null;
-    const comum = temPartes ? (cob || 0) + (desc || 0) + (vaga || 0) : comTot;
+
+    // v1.2.2: com garagem separada e só o total da área comum, soma os dois
+    // (antes a área comum era descartada). Se o total declarado já fecha
+    // sem a garagem, ela está dentro da área comum e não soma de novo.
+    let comum;
+    if (cob != null || desc != null) {
+      comum = (cob || 0) + (desc || 0) + (vaga || 0);
+    } else if (comTot != null) {
+      const vagaJaInclusa = decl != null && Math.abs(decl - (priv + comTot)) <= 0.05;
+      comum = vagaJaInclusa ? comTot : comTot + (vaga || 0);
+    } else {
+      comum = vaga;
+    }
+
     parsed._areas = { privativa: priv, comum_coberta: cob, comum_descoberta: desc, vaga_garagem: vaga, comum_total: comum, total_declarada: decl, total_edificada: edif, conferencia: null };
     if (priv != null && comum != null) {
       const calc = priv + comum;
