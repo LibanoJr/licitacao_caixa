@@ -31,6 +31,7 @@ export default async function handler(req, res) {
   try {
     const cidadeFiltro = req.query.cidade ? String(req.query.cidade).toLowerCase().trim() : null;
     const dias = req.query.dias ? Number(req.query.dias) : null;
+    const versao = req.query.versao ? String(req.query.versao).trim() : null; // ?versao=1.1 ou ?versao=2
 
     const pares = await sql`
       SELECT id, cidade_identificada, regiao_identificada, valor_estimado,
@@ -40,6 +41,9 @@ export default async function handler(req, res) {
         AND valor_estimado IS NOT NULL -- recusas não têm estimativa; entrariam como -100%
         AND (${cidadeFiltro}::text IS NULL OR cidade_identificada = ${cidadeFiltro})
         AND (${dias}::int IS NULL OR criado_em >= now() - make_interval(days => ${dias}::int))
+        AND (${versao}::text IS NULL OR COALESCE(versao_modelo, precificacao_bruta->'modelo'->>'versao') LIKE ${versao}::text || '%')
+        AND usado_em_treino IS NOT TRUE
+        AND (ambiente IS NULL OR ambiente = 'production')
       ORDER BY criado_em DESC
     `;
 
@@ -70,8 +74,7 @@ export default async function handler(req, res) {
 
     return res.status(200).json({
       total_pares: pares.length,
-      filtros: { cidade: cidadeFiltro || "todas", periodo_dias: dias || "todos" },
-      mape_percentual: Number(mape.toFixed(2)),
+      filtros: { cidade: cidadeFiltro || "todas", periodo_dias: dias || "todos", versao: versao || "todas" },      mape_percentual: Number(mape.toFixed(2)),
       vies_percentual: Number(vies.toFixed(2)),
       vies_interpretacao:
         vies > 1 ? "Modelo tende a SUPERESTIMAR" : vies < -1 ? "Modelo tende a SUBESTIMAR" : "Sem viés sistemático relevante",
