@@ -4,7 +4,10 @@
 // automática já existente, pra permitir a comparação estatística.
 //
 // POST /api/registrar-avaliacao
-// Body: { id: <id do registro em precificacoes>, valor_real_avaliado: <número>, fonte_valor_real: <texto opcional> }
+// Body: { id: <id do registro em precificacoes>, valor_real_avaliado: <número ou texto>, fonte_valor_real: <texto opcional> }
+//
+// 10/12/2026: aceita valor em formato brasileiro. Antes, o texto "450.000"
+// era gravado como R$ 450 e distorcia o MAPE do fluxo pareado.
 
 import { neon } from "@neondatabase/serverless";
 
@@ -16,6 +19,22 @@ const CONNECTION_STRING =
   process.env.POSTGRES_URL_NON_POOLING;
 
 const sql = CONNECTION_STRING ? neon(CONNECTION_STRING) : null;
+
+// Abaixo disso não é valor de imóvel, é erro de digitação
+const VALOR_MINIMO = 10000;
+
+// Aceita 450000, "450000.00", "450.000", "450.000,00" e "R$ 450.000,00"
+function lerValor(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (v === null || v === undefined) return null;
+  const t = String(v).replace(/[^\d,.]/g, "");
+  if (!t) return null;
+  let n;
+  if (t.includes(",")) n = Number(t.replace(/\./g, "").replace(",", "."));
+  else if (/^\d+\.\d{1,2}$/.test(t)) n = Number(t);
+  else n = Number(t.replace(/\./g, ""));
+  return Number.isFinite(n) ? n : null;
+}
 
 export default async function handler(req, res) {
   if (req.method !== "POST") {
@@ -34,9 +53,12 @@ export default async function handler(req, res) {
       return res.status(400).json({ erro: "Campo 'id' ausente ou inválido — deve ser o id do registro em /api/historico." });
     }
 
-    const valor = Number(valor_real_avaliado);
-    if (!Number.isFinite(valor) || valor <= 0) {
+    const valor = lerValor(valor_real_avaliado);
+    if (valor === null || valor <= 0) {
       return res.status(400).json({ erro: "Campo 'valor_real_avaliado' ausente ou inválido." });
+    }
+    if (valor < VALOR_MINIMO) {
+      return res.status(400).json({ erro: `Valor lido como R$ ${valor}, abaixo do mínimo de R$ ${VALOR_MINIMO}. Confira a digitação.` });
     }
 
     const fonte = fonte_valor_real ? String(fonte_valor_real).slice(0, 200) : "NBR14653_fluxo_pareado";
@@ -55,7 +77,7 @@ export default async function handler(req, res) {
 
     const registro = resultado[0];
     const desvioPercentual = registro.valor_estimado
-      ? ((registro.valor_estimado - registro.valor_real_avaliado) / registro.valor_real_avaliado) * 100
+      ? ((Number(registro.valor_estimado) - Number(registro.valor_real_avaliado)) / Number(registro.valor_real_avaliado)) * 100
       : null;
 
     return res.status(200).json({
