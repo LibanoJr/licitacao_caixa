@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Leitura de matrículas em lote</title>
+<style>
+  body { margin: 0; padding: 28px 16px; background: #f7f8fa; color: #1a2332; font-family: -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p { color: #5b6472; font-size: 14px; line-height: 1.5; }
+  .painel { background: #fff; border: 1px solid #e2e5ea; border-radius: 10px; padding: 20px; margin: 16px 0; }
+  label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  input[type=password] { width: 280px; max-width: 100%; box-sizing: border-box; padding: 9px; border: 1px solid #c9ced6; border-radius: 6px; font-size: 14px; }
+  input[type=file] { display: none; }
+  .acoes { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+  button { padding: 10px 16px; border: 1px solid #1e3a5f; border-radius: 7px; background: #fff; color: #1e3a5f; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.principal { background: #1e3a5f; color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .tabela { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; vertical-align: top; padding: 8px; border-bottom: 1px solid #e2e5ea; }
+  td { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Leitura de matrículas em lote</h1>
+  <p>Selecione uma pasta ou vários PDFs. Cada matrícula é lida, precificada e gravada no histórico. No fim, exporte a planilha com todos os dados.</p>
+
+  <div class="painel">
+    <label for="chave">Chave de acesso</label>
+    <input type="password" id="chave" autocomplete="off">
+    <div class="acoes">
+      <button id="btnPasta">Selecionar pasta</button>
+      <button id="btnArquivos">Selecionar PDFs</button>
+      <button id="btnProcessar" class="principal" disabled>Processar</button>
+      <button id="btnExportar" disabled>Exportar planilha</button>
+      <button id="btnLimpar" disabled>Limpar</button>
+    </div>
+    <input type="file" id="pasta" webkitdirectory multiple>
+    <input type="file" id="arquivos" accept="application/pdf" multiple>
+    <p id="resumo" aria-live="polite">Nenhum arquivo selecionado.</p>
+  </div>
+
+  <div class="painel tabela">
+    <table>
+      <thead><tr><th>Arquivo</th><th>Leitura</th><th>Matrícula</th><th>Valor estimado</th><th>Situação</th><th>Motivos</th></tr></thead>
+      <tbody id="linhas"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const LIMITE_BYTES = 3.3 * 1024 * 1024; // acima disso a Vercel pode recusar o envio
+let itens = [];
+let rodando = false;
+
+function adicionar(lista) {
+  for (const file of lista) {
+    const nome = file.webkitRelativePath || file.name;
+    const ehPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    const repetido = itens.some((i) => i.nome === nome && i.file.size === file.size);
+    if (ehPdf && !repetido) itens.push({ file, nome, status: 'aguardando', dados: null, preco: null, erro: null });
+  }
+  desenhar();
+}
+
+function paraBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result.split(',')[1]);
+    r.onerror = () => reject(new Error('Falha ao abrir o arquivo.'));
+    r.readAsDataURL(file);
+  });
+}
+
+async function enviar(url, corpo, cabecalhos = {}) {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...cabecalhos },
+    body: JSON.stringify(corpo),
+  });
+  const texto = await resp.text();
+  let json = {};
+  try { json = JSON.parse(texto); } catch { /* resposta sem JSON */ }
+  if (!resp.ok) {
+    const erro = new Error(resp.status === 413 ? 'Arquivo grande demais para envio.' : json.error || json.erro || `Erro HTTP ${resp.status}`);
+    erro.status = resp.status;
+    throw erro;
+  }
+  return json;
+}
+
+function situacao(i) {
+  if (i.erro) return 'erro';
+  if (!i.preco) return '';
+  if (i.preco.erro) return 'erro no cálculo';
+  if (i.preco.tipo_resposta === 'recusa') return 'recusada';
+  return i.preco.precisa_revisao_manual ? 'revisar' : 'ok';
+}
+
+function motivos(i) {
+  const p = i.preco || {};
+  return i.erro || p.erro || p.fundamentacao || (p.motivos_revisao || []).join('; ');
+}
+
+function desenhar() {
+  const corpo = $('linhas');
+  corpo.replaceChildren();
+  for (const i of itens) {
+    const valor = i.preco && i.preco.valor_estimado;
+    const aviso = i.file.size > LIMITE_BYTES && i.status === 'aguardando' ? ' (grande, pode falhar)' : '';
+    const colunas = [
+      i.nome,
+      i.status + aviso,
+      i.dados ? i.dados.numero_matricula : '',
+      valor ? Number(valor).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) : '',
+      situacao(i),
+      motivos(i),
+    ];
+    const tr = document.createElement('tr');
+    for (const c of colunas) {
+      const td = document.createElement('td');
+      td.textContent = c ?? '';
+      tr.appendChild(td);
+    }
+    corpo.appendChild(tr);
+  }
+  const prontos = itens.filter((i) => i.status === 'concluído').length;
+  const erros = itens.filter((i) => i.status === 'erro').length;
+  $('resumo').textContent = itens.length
+    ? `${itens.length} arquivo(s), ${prontos} concluído(s), ${erros} com erro.`
+    : 'Nenhum arquivo selecionado.';
+  $('btnProcessar').disabled = rodando || prontos === itens.length;
+  $('btnExportar').disabled = rodando || prontos + erros === 0;
+  $('btnLimpar').disabled = rodando || itens.length === 0;
+  $('btnPasta').disabled = rodando;
+  $('btnArquivos').disabled = rodando;
+}
+
+async function processar() {
+  rodando = true;
+  for (const i of itens.filter((x) => x.status !== 'concluído')) {
+    i.status = 'lendo...';
+    i.erro = null;
+    desenhar();
+    try {
+      const fileBase64 = await paraBase64(i.file);
+      const inicio = performance.now();
+      i.dados = await enviar('/api/extract', { fileBase64 }, { 'x-app-key': $('chave').value.trim() });
+      const tempo = Math.round(performance.now() - inicio);
+      try {
+        i.preco = await enviar('/api/price', { ...i.dados, _tempo_extracao_ms: tempo });
+      } catch (e) {
+        i.preco = { erro: e.message };
+      }
+      i.status = 'concluído';
+    } catch (e) {
+      i.status = 'erro';
+      i.erro = e.message;
+      if (e.status === 401) break; // chave errada: não adianta seguir
+    }
+    desenhar();
+  }
+  rodando = false;
+  desenhar();
+}
+
+function celula(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'number') return String(v).replace('.', ',');
+  if (typeof v === 'boolean') return v ? 'sim' : 'não';
+  if (Array.isArray(v)) {
+    return v.map((x) => (x && typeof x === 'object' ? Object.values(x).filter(Boolean).join(' | ') : x)).join('; ');
+  }
+  return typeof v === 'object' ? JSON.stringify(v) : String(v);
+}
+
+function achatar(obj) {
+  const saida = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      for (const [sk, sv] of Object.entries(v)) saida[`${k}.${sk}`] = celula(sv);
+    } else {
+      saida[k] = celula(v);
+    }
+  }
+  return saida;
+}
+
+function exportar() {
+  const linhas = itens.filter((i) => i.status === 'concluído' || i.status === 'erro').map((i) => {
+    const p = i.preco || {};
+    const c = p.detalhes_calculo || {};
+    return {
+      arquivo: i.nome,
+      situacao: situacao(i),
+      motivos: motivos(i),
+      valor_estimado: celula(p.valor_estimado),
+      bairro_identificado: celula(c.regiao_identificada),
+      preco_m2: celula(c.preco_m2_utilizado),
+      area_usada_m2: celula(c.area_utilizada_m2),
+      versao_modelo: celula((p.modelo || {}).versao),
+      id_registro: celula(p.id_registro),
+      ...achatar(i.dados),
+    };
+  });
+  const colunas = [...new Set(linhas.flatMap((l) => Object.keys(l)))];
+  const aspas = (v) => {
+    const t = String(v ?? '');
+    return `"${(/^[=+@]/.test(t) ? "'" + t : t).replace(/"/g, '""')}"`;
+  };
+  const csv = [colunas, ...linhas.map((l) => colunas.map((c) => l[c]))].map((l) => l.map(aspas).join(';')).join('\r\n');
+  const url = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'matriculas_lote.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+$('btnPasta').addEventListener('click', () => $('pasta').click());
+$('btnArquivos').addEventListener('click', () => $('arquivos').click());
+for (const id of ['pasta', 'arquivos']) {
+  $(id).addEventListener('change', (e) => { adicionar(e.target.files); e.target.value = ''; });
+}
+$('btnProcessar').addEventListener('click', processar);
+$('btnExportar').addEventListener('click', exportar);
+$('btnLimpar').addEventListener('click', () => { itens = []; desenhar(); });
+</script>
+</body>
+</html>
