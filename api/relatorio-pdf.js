@@ -10,6 +10,9 @@
 // (precificacao_bruta), não de constantes deste arquivo: assim o PDF de
 // uma precificação antiga mostra a versão que realmente a gerou (item
 // 20.14, controle de versão) e não há duas cópias pra manter em sincronia.
+//
+// 10/12/2026: informa correção manual dos dados; rodapé de metodologia
+// depende do tipo de modelo gravado no registro.
 
 import { neon } from "@neondatabase/serverless";
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
@@ -28,6 +31,10 @@ const LARGURA_PAGINA = 595; // A4
 const ALTURA_PAGINA = 842;
 const LARGURA_UTIL = LARGURA_PAGINA - 2 * MARGEM;
 
+const TIPO_BASELINE = "baseline_deterministico_referencia_regional";
+const RODAPE_BASELINE =
+  "Este relatório reflete um modelo baseline determinístico (tabela de referência de preço/m² por região com ajustes fixos), não um modelo estatístico treinado. Os preços de referência de São Paulo são medianas de preço de oferta (anúncios), não de transação. Ver Relatório do Modelo, Seção 3.1, para a metodologia completa.";
+
 function formatarBRL(valor) {
   if (valor === null || valor === undefined || valor === "") return "—";
   return new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(Number(valor));
@@ -45,6 +52,7 @@ async function gerarPdf(registro) {
   const fonteBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
   const bruta = lerJson(registro.precificacao_bruta);
+  const extracao = lerJson(registro.extracao_bruta);
   const modelo = bruta.modelo || {};
   const rts = bruta.responsaveis_tecnicos || {};
   const recusa = registro.tipo_resposta === "recusa";
@@ -118,6 +126,9 @@ async function gerarPdf(registro) {
   linha(`Cidade identificada: ${registro.cidade_identificada || "não identificada"}`);
   linha(`Bairro/região identificado: ${registro.regiao_identificada || "não reconhecido"}`);
   linha(`Área privativa: ${registro.area_privativa_m2 ?? "—"} m²   ·   Área total: ${registro.area_total_m2 ?? "—"} m²`);
+  if (extracao._corrigido_manualmente === true) {
+    linha("Dados corrigidos manualmente após a leitura automática.", { bold: true });
+  }
 
   if (recusa) {
     secao("Resultado: ordem de serviço recusada (item 9.5 do Anexo I)");
@@ -155,10 +166,10 @@ async function gerarPdf(registro) {
   linha(`Modelo: ${modelo.versao || "—"} (${modelo.data_atualizacao || "—"}) — ${modelo.tipo_modelo || ""}`);
 
   y -= 10;
-  linha(
-    "Este relatório reflete um modelo baseline determinístico (tabela de referência de preço/m² por região com ajustes fixos), não um modelo estatístico treinado. Os preços de referência de São Paulo são medianas de preço de oferta (anúncios), não de transação. Ver Relatório do Modelo, Seção 3.1, para a metodologia completa.",
-    { size: 8, color: rgb(0.35, 0.35, 0.35) }
-  );
+  const rodape = !modelo.tipo_modelo || modelo.tipo_modelo === TIPO_BASELINE
+    ? RODAPE_BASELINE
+    : (modelo.descricao || "Ver Relatório do Modelo para a metodologia completa.");
+  linha(rodape, { size: 8, color: rgb(0.35, 0.35, 0.35) });
 
   return pdfDoc.save();
 }
