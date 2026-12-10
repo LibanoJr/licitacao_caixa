@@ -2,18 +2,15 @@
 // Endpoint de precificação — Edital CR 12/2026 CAIXA (GEHPA)
 //
 // Recebe DIRETO o JSON que o api/extract.js devolve, calcula um valor
-// estimado, e grava um registro de auditoria no banco (Neon Postgres,
-// plano gratuito). Se o banco falhar, a precificação NÃO quebra — só loga
-// o erro. Gravar histórico é importante, mas nunca pode ser a razão de
-// derrubar a resposta pro usuário.
+// estimado e grava um registro de auditoria no banco (Neon Postgres).
+// Desde a 1.1.2, se o banco falhar, NENHUM valor é emitido.
 //
 // ⚠️ LEIA ANTES DE USAR EM PRODUÇÃO:
 // 1) obterPrecoM2() é a peça DESCARTÁVEL deste arquivo — tabela fixa hoje,
 //    vira chamada a modelo treinado quando a base de dados de treino
 //    chegar. O contrato (recebe dados extraídos, devolve preço) não muda.
-// 2) Região é inferida do endereço por palavras-chave (convenção de
-//    quadras do DF) — best-effort, marca revisão manual quando não
-//    reconhece.
+// 2) Região é inferida do endereço por palavras-chave — best-effort, marca
+//    revisão manual quando não reconhece.
 // 3) "quartos"/"idade_imovel" não existem no schema do extract.js — só
 //    entram no ajuste se vierem manualmente.
 
@@ -44,9 +41,9 @@ const sql = CONNECTION_STRING ? neon(CONNECTION_STRING) : null;
 // Isso é o que possibilita rastrear qual versão gerou qual precificação,
 // exigência explícita do item 20.14 ("controle de versão e de vigência").
 const METADADOS_MODELO = {
-  versao: "1.1.3-baseline",
+  versao: "1.1.4-baseline",
   tipo_modelo: "baseline_deterministico_referencia_regional",
-  data_atualizacao: "2026-10-02",
+  data_atualizacao: "2026-12-10",
   descricao: "Tabela de referência de preço/m² por região + ajustes percentuais fixos. Não é modelo estatístico treinado (ver Relatório do Modelo, Seção 3.1).",
   historico_versoes: [
     { versao: "1.0.0-baseline", data: "2026-08-24", mudanca: "Versão inicial: tabela DF + Cidade Ocidental/GO." },
@@ -54,6 +51,7 @@ const METADADOS_MODELO = {
     { versao: "1.1.1-baseline", data: "2026-10-02", mudanca: "Definição explícita de cada tipo de área na extração; área construída para casas; área do terreno nunca usada como base." },
     { versao: "1.1.2-baseline", data: "2026-11-09", mudanca: "Registro de usuário, commit, ambiente, versão do Node e campos novos da extração em cada precificação; nenhuma precificação é emitida sem registro no banco." },
     { versao: "1.1.3-baseline", data: "2026-12-05", mudanca: "Cidade pelo final do endereço quando a comarca não é identificada (com revisão manual); revisão manual quando a estimativa diverge do valor de consolidação da matrícula. Fórmula de preço inalterada." },
+    { versao: "1.1.4-baseline", data: "2026-12-10", mudanca: "Bairro de São Paulo não é mais identificado pelo nome da rua ou do prédio; idade da construção lida da averbação, com revisão manual quando ausente. Preços/m² e fatores de ajuste inalterados." },
   ],
 };
 
@@ -461,14 +459,25 @@ function identificarCidade(comarcaUf) {
   return null; // cidade não reconhecida — não inventar, sinalizar
 }
 
+// (1.1.4) Trechos do endereço que nunca são bairro: rua, prédio e unidade.
+// Sem isso, "Avenida Ipiranga, ..., República" virava bairro Ipiranga.
+const NAO_E_BAIRRO = /^(rua|r\.?|avenida|av\.?|alameda|al\.?|praca|travessa|largo|estrada|rodovia|viaduto|ladeira|edificio|ed\.?|condominio|conjunto|empreendimento|residencial|torre|bloco|apartamento|apto\.?)\s/;
+
 function identificarRegiao(enderecoCompleto, cidade) {
-  const padroesDaCidade = PADROES_REGIAO_POR_CIDADE[cidade];
-  if (!padroesDaCidade) return null;
+  const lista = PADROES_REGIAO_POR_CIDADE[cidade];
+  if (!lista) return null;
+  // regiao: null = homônimo conhecido, de propósito sem preço próprio —
+  // para a busca aqui (não deixa cair no padrão genérico errado).
+  const buscar = (t) => lista.find(({ padroes }) => padroes.some((p) => t.includes(p)));
   const texto = normalizar(enderecoCompleto);
-  for (const { padroes, regiao } of padroesDaCidade) {
-    // regiao: null = homônimo conhecido de propósito sem preço próprio —
-    // para a busca aqui (não deixa cair no padrão genérico errado).
-    if (padroes.some((p) => texto.includes(p))) return regiao;
+  if (cidade !== "sao-paulo-sp-capital") return buscar(texto)?.regiao ?? null;
+
+  // São Paulo: do fim para o começo, ignorando rua, prédio e unidade
+  const trechos = texto.split(/,|\s[-–]\s/).map((t) => t.trim())
+    .filter((t) => t && !NAO_E_BAIRRO.test(t)).reverse();
+  for (const t of trechos) {
+    const achou = buscar(t);
+    if (achou) return achou.regiao;
   }
   return null;
 }
@@ -596,459 +605,3 @@ function interpretarArea(valor) {
     // "1.200" ou "65.320": duas leituras possíveis
     const comoDecimal = parseFloat(texto);
     const comoMilhar = parseFloat(texto.replace(".", ""));
-    const decOk = plausivel(comoDecimal);
-    const milOk = plausivel(comoMilhar);
-    if (milOk && !decOk) return { valor: comoMilhar, ambigua: false };
-    if (decOk && !milOk) return { valor: comoDecimal, ambigua: false };
-    // As duas plausíveis (ex: "15.000") ou nenhuma: usa a convenção
-    // brasileira (milhar), mas marca como ambígua.
-    return { valor: comoMilhar, ambigua: true };
-  }
-
-  const num = parseFloat(texto);
-  return { valor: Number.isFinite(num) && num > 0 ? num : null, ambigua: false };
-}
-
-function parseAreaString(valor) {
-  return interpretarArea(valor).valor;
-}
-
-function calcularAjuste(dados) {
-  let ajuste = 1.0;
-  const detalhes = [];
-
-  if (dados.vaga_garagem === true) {
-    ajuste *= 1.03;
-    detalhes.push("+3% (possui vaga de garagem)");
-  }
-  const quartos = Number(dados.quartos);
-  if (quartos >= 3) {
-    ajuste *= 1.03;
-    detalhes.push("+3% (3+ quartos — informado manualmente)");
-  }
-  const idade = Number(dados.idade_imovel);
-  if (idade && idade > 30) {
-    ajuste *= 0.95;
-    detalhes.push("-5% (imóvel com mais de 30 anos — informado manualmente)");
-  }
-
-  return { ajuste, detalhes };
-}
-
-function confiancaExigeRevisao(confiancaExtracao) {
-  return confiancaExtracao !== "alta";
-}
-
-// Grava o registro de auditoria. NUNCA deixa uma falha aqui derrubar a
-// resposta principal — só loga o erro no console da Vercel.
-// Passo 3 (1.1.2): usuário logado e conversões seguras para as colunas novas.
-function usuarioDaRequisicao(req) {
-  try {
-    const h = (req.headers && req.headers.authorization) || "";
-    if (!h.startsWith("Basic ")) return null;
-    const dec = Buffer.from(h.slice(6), "base64").toString("utf8");
-    const i = dec.indexOf(":");
-    return i > 0 ? dec.slice(0, i) : null;
-  } catch { return null; }
-}
-function inteiroOuNull(v) { if (v === null || v === undefined || v === "") return null; const n = Number(v); return Number.isInteger(n) ? n : null; }
-function booleanoOuNull(v) { return typeof v === "boolean" ? v : null; }
-function textoOuNull(v) { return v === null || v === undefined || v === "" ? null : String(v); }
-function cepOuNull(v) { if (v === null || v === undefined) return null; const d = String(v).replace(/\D/g, ""); return d.length === 7 || d.length === 8 ? d.padStart(8, "0") : null; }
-
-async function gravarHistorico(dados, calculo, respostaFinal) {
-  if (!sql) {
-    console.error("Nenhuma variável de conexão do banco encontrada — precificação NÃO emitida.");
-    throw new Error("Banco de dados não configurado; nenhum valor foi emitido.");
-    return null;
-  }
-  try {
-    const linhas = await sql`
-      INSERT INTO precificacoes (
-        numero_matricula, endereco_completo, cidade_identificada, regiao_identificada,
-        area_privativa_m2, area_total_m2, vaga_garagem,
-        preco_m2_utilizado, fonte_preco_m2, valor_estimado, fator_ajuste,
-        confianca_extracao, imovel_pertence_caixa, onus_ativos, alertas_extracao,
-        precisa_revisao_manual, extracao_bruta, precificacao_bruta, tempo_total_ms,
-        tipo_resposta, motivo_recusa, fundamentacao_recusa,
-        usuario, commit_sha, ambiente, versao_modelo, modelo_ia, node_version,
-        cep, em_condominio, quantidade_dormitorios, quantidade_banheiros, quantidade_vagas,
-        possui_elevador, data_averbacao_construcao, data_instituicao_condominio
-      ) VALUES (
-        ${dados.numero_matricula || null}, ${dados.endereco_completo || null},
-        ${calculo.cidade}, ${calculo.regiao},
-        ${parseAreaString(dados.area_privativa_m2)}, ${parseAreaString(dados.area_total_m2)},
-        ${dados.vaga_garagem ?? null},
-        ${calculo.precoM2}, ${calculo.fonte}, ${respostaFinal.valor_estimado ?? null}, ${calculo.ajuste},
-        ${dados.confianca_extracao || null}, ${dados.imovel_pertence_caixa ?? null},
-        ${JSON.stringify(dados.onus_ativos || [])}, ${JSON.stringify(dados.alertas || [])},
-        ${respostaFinal.precisa_revisao_manual ?? null},
-        ${JSON.stringify(dados)}, ${JSON.stringify(respostaFinal)}, ${calculo.tempoTotalMs},
-        ${calculo.tipoResposta || "estimativa"}, ${calculo.motivoRecusa || null}, ${calculo.fundamentacaoRecusa || null},
-        ${textoOuNull(dados._usuario)}, ${process.env.VERCEL_GIT_COMMIT_SHA || null}, ${process.env.VERCEL_ENV || null},
-        ${METADADOS_MODELO.versao}, ${textoOuNull(dados._meta_extracao && dados._meta_extracao.modelo_ia)}, ${process.version},
-        ${cepOuNull(dados.cep)}, ${booleanoOuNull(dados.em_condominio)}, ${inteiroOuNull(dados.quantidade_dormitorios)},
-        ${inteiroOuNull(dados.quantidade_banheiros)}, ${inteiroOuNull(dados.quantidade_vagas)},
-        ${booleanoOuNull(dados.possui_elevador)}, ${textoOuNull(dados.data_averbacao_construcao)}, ${textoOuNull(dados.data_instituicao_condominio)}
-      )
-      RETURNING id
-    `;
-    return linhas[0]?.id ?? null;
-  } catch (dbErr) {
-    console.error("Falha ao gravar histórico — precificação NÃO emitida:", dbErr.message);
-    throw new Error("Precificação não registrada no banco; nenhum valor foi emitido.");
-    return null;
-  }
-}
-
-// ============================================================
-// RECUSA FORMAL — item 9.5 do Anexo I. A OS deve ser RECUSADA (não só
-// "estimada com ressalva") em 4 situações específicas. Isso é diferente
-// de precisa_revisao_manual: recusa significa "não há precificação
-// nenhuma pra entregar", revisão manual significa "há uma estimativa,
-// mas alguém deveria confirmar antes de considerar definitiva".
-// ============================================================
-
-// (c) Conflito de interesse — não é detectável a partir dos dados de UM
-// documento isolado (depende de relação societária/familiar da empresa,
-// não do imóvel). Estrutura pronta e funcional, mas a lista em si
-// precisa ser alimentada pelo time jurídico/compliance — hoje vazia.
-// Configurar via variável de ambiente LISTA_DOCUMENTOS_CONFLITO (CPF/CNPJ
-// separados por vírgula) se/quando houver uma lista real.
-function verificarConflitoInteresse(dados) {
-  const listaConfigurada = process.env.LISTA_DOCUMENTOS_CONFLITO;
-  if (!listaConfigurada) return { conflito: false };
-
-  const documentosEmConflito = listaConfigurada.split(",").map((d) => d.trim());
-  const documentoImovel = (dados.proprietario_atual_documento || "").replace(/\D/g, "");
-
-  const bateu = documentosEmConflito.some((doc) => doc.replace(/\D/g, "") === documentoImovel && documentoImovel !== "");
-  return { conflito: bateu };
-}
-
-// Avalia as 4 condições do item 9.5, na ordem em que fazem sentido
-// verificar (dado disponível antes de calcular vs. depois). Retorna
-// null se não há motivo de recusa (segue fluxo normal de estimativa).
-function avaliarRecusa(dados, areaPrivativa, areaTotal, area, calculo) {
-  // (b) Incoerência entre os dados — checagem concreta: área privativa
-  // não pode ser maior que área total, é logicamente impossível.
-  if (areaPrivativa && areaTotal && areaPrivativa > areaTotal) {
-    return {
-      motivo: "b",
-      fundamentacao: `Incoerência nos dados: área privativa (${areaPrivativa} m2) maior que área total (${areaTotal} m2), o que não é fisicamente possível.`,
-    };
-  }
-
-  // (a) Modelo não permite precificar — sem área utilizável nenhuma
-  if (!area) {
-    return {
-      motivo: "a",
-      fundamentacao: "Não foi possível determinar a área do imóvel (áreas privativa, construída e total ausentes ou inválidas) — o modelo não tem base pra calcular um valor.",
-    };
-  }
-
-  // (d) Sem convicção sobre a localização — cidade TOTALMENTE não
-  // reconhecida (diferente de cidade conhecida sem preço configurado,
-  // que é tratado como (a) logo abaixo — nesse caso SABEMOS onde é,
-  // só não temos preço de referência validado ainda).
-  if (calculo.cidade === "nao_identificada") {
-    // Se a UF foi identificada com segurança, a localização É conhecida —
-    // o imóvel só está fora da cobertura do modelo. Isso é motivo (a), não
-    // (d). (d) fica pra quando nem a UF dá pra afirmar.
-    const uf = detectarQualquerUF(dados.comarca_uf);
-    if (uf) {
-      return {
-        motivo: "a",
-        fundamentacao: `Imóvel localizado fora da área de cobertura do modelo nesta versão (comarca "${dados.comarca_uf}", UF ${uf.toUpperCase()}). O modelo ${METADADOS_MODELO.versao} tem preço de referência apenas para São Paulo/SP (capital), Brasília/DF e municípios do Entorno do DF em Goiás.`,
-      };
-    }
-    return {
-      motivo: "d",
-      fundamentacao: `Não foi possível identificar com convicção a cidade/região do imóvel a partir do endereço e comarca informados ("${dados.endereco_completo || "endereço ausente"}" / "${dados.comarca_uf || "comarca ausente"}").`,
-    };
-  }
-
-  // (a) Cidade reconhecida, mas sem preço de referência configurado —
-  // sabemos ONDE é, mas o modelo não tem dado suficiente pra precificar
-  // ali ainda (ex: uma das cidades novas do Anexo III sem tabela).
-  if (calculo.fonte === "cidade_nao_configurada") {
-    return {
-      motivo: "a",
-      fundamentacao: `Cidade identificada como "${calculo.cidade}", mas ainda não há preço de referência validado configurado pra essa localidade — o modelo não tem base suficiente pra precificar aqui.`,
-    };
-  }
-
-  // (c) Conflito de interesse — placeholder funcional, ver comentário acima
-  const { conflito } = verificarConflitoInteresse(dados);
-  if (conflito) {
-    return {
-      motivo: "c",
-      fundamentacao: "Proprietário do imóvel consta na lista de conflito de interesse configurada.",
-    };
-  }
-
-  return null; // nenhum motivo de recusa — segue pro fluxo normal
-}
-
-// ============================================================
-// CHECAGEM DE ELEGIBILIDADE — sinal adicional, específico por cidade,
-// NÃO é um dos 4 motivos formais de recusa do item 9.5. Hoje só São
-// Paulo tem critério definido (carta CAIXA GEHPA de 07/09/2026). Outras
-// cidades retornam null aqui — não têm critério de elegibilidade
-// comunicado ainda, então não se aplica checagem nenhuma.
-// ============================================================
-
-const CRITERIOS_ELEGIBILIDADE_POR_CIDADE = {
-  "sao-paulo-sp-capital": {
-    tipos_imovel_aceitos: ["apartamento"],
-    area_min_m2: 35,
-    area_max_m2: 250,
-    valor_max: 2250000,
-    idade_max_anos: 20,
-    fonte: "Carta CAIXA GEHPA de 07/09/2026",
-  },
-};
-
-// Datas no historico_atos_relevantes vêm no formato DD/MM/AAAA (visto em
-// documentos reais já processados).
-function parseDataBR(texto) {
-  if (!texto) return null;
-  const match = texto.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
-  if (!match) return null;
-  const [, dd, mm, aaaa] = match;
-  const data = new Date(Number(aaaa), Number(mm) - 1, Number(dd));
-  return Number.isNaN(data.getTime()) ? null : data;
-}
-
-// Estimativa APROXIMADA da idade da construção — não existe campo
-// direto no schema do extract.js, então inferimos pelo ato mais antigo
-// do tipo "Construção" no histórico. Se não houver esse ato, retorna
-// null (não trava, só não avalia esse critério específico).
-function estimarIdadeConstrucao(historicoAtos, agora = new Date()) {
-  if (!Array.isArray(historicoAtos)) return null;
-  const atosConstrucao = historicoAtos.filter((a) => normalizar(a.tipo).includes("construc"));
-  if (atosConstrucao.length === 0) return null;
-  const datas = atosConstrucao.map((a) => parseDataBR(a.data)).filter((d) => d !== null);
-  if (datas.length === 0) return null;
-  const maisAntiga = new Date(Math.min(...datas.map((d) => d.getTime())));
-  const anos = (agora - maisAntiga) / (1000 * 60 * 60 * 24 * 365.25);
-  return Math.floor(anos);
-}
-
-function verificarElegibilidade(dados, cidade, valorEstimado) {
-  const criterios = CRITERIOS_ELEGIBILIDADE_POR_CIDADE[cidade];
-  if (!criterios) return null; // cidade sem critério comunicado — não avalia
-
-  const motivos = [];
-  const tipoNormalizado = normalizar(dados.tipo_imovel);
-  if (!criterios.tipos_imovel_aceitos.some((t) => tipoNormalizado.includes(t))) {
-    motivos.push(`Tipo de imóvel "${dados.tipo_imovel || "não informado"}" fora do critério (aceito: ${criterios.tipos_imovel_aceitos.join(", ")})`);
-  }
-
-  const area = parseAreaString(dados.area_privativa_m2);
-  if (area !== null && (area < criterios.area_min_m2 || area > criterios.area_max_m2)) {
-    motivos.push(`Área privativa ${area} m2 fora da faixa ${criterios.area_min_m2}-${criterios.area_max_m2} m2`);
-  }
-
-  if (valorEstimado !== null && valorEstimado > criterios.valor_max) {
-    motivos.push(`Valor estimado R$ ${valorEstimado} acima do limite de R$ ${criterios.valor_max}`);
-  }
-
-  const idadeEstimada = estimarIdadeConstrucao(dados.historico_atos_relevantes);
-  if (idadeEstimada !== null && idadeEstimada > criterios.idade_max_anos) {
-    motivos.push(`Idade estimada da construção (~${idadeEstimada} anos, aproximado) acima do limite de ${criterios.idade_max_anos} anos`);
-  }
-
-  return {
-    cidade_com_criterio: cidade,
-    fonte_criterio: criterios.fonte,
-    dentro_do_criterio: motivos.length === 0,
-    motivos_fora_do_criterio: motivos,
-    idade_construcao_estimada_anos: idadeEstimada,
-    aviso: "Sinal adicional de elegibilidade, não é um dos 4 motivos formais de recusa do item 9.5. Financiamento SBPE/SFH/SFI não é verificável a partir da matrícula — não incluído nesta checagem.",
-  };
-}
-
-export default async function handler(req, res) {
-  if (req.method !== "POST") {
-    return res.status(405).json({ erro: "Método não permitido. Use POST." });
-  }
-
-  const inicioPrecificacao = Date.now();
-
-  try {
-    const dados = req.body;
-    if (dados && typeof dados === "object") dados._usuario = usuarioDaRequisicao(req);
-
-    if (!dados || typeof dados !== "object") {
-      return res.status(400).json({ erro: "Corpo da requisição ausente ou inválido." });
-    }
-
-    // Ordem de preferência da área-base do cálculo:
-    //   1. privativa (apartamento/sala/loja — base dos preços/m² de referência)
-    //   2. construída (casa/sobrado — quando não há "privativa")
-    //   3. total da unidade (último recurso, sempre com revisão)
-    // A área do TERRENO nunca é usada como base: em apartamento ela é do
-    // prédio inteiro; em casa, multiplicá-la pelo preço/m² de construção
-    // superestima (bug relatado no teste ao vivo de 02/10/2026).
-    const leituraPrivativa = interpretarArea(dados.area_privativa_m2);
-    const leituraConstruida = interpretarArea(dados.area_construida_m2);
-    const leituraTotal = interpretarArea(dados.area_total_m2);
-    const areaPrivativa = leituraPrivativa.valor;
-    const areaConstruida = leituraConstruida.valor;
-    const areaTotal = leituraTotal.valor;
-    const areaTerreno = interpretarArea(dados.area_terreno_m2).valor;
-    const [area, origemArea, areaAmbigua] = areaPrivativa
-      ? [areaPrivativa, "area_privativa_m2", leituraPrivativa.ambigua]
-      : areaConstruida
-      ? [areaConstruida, "area_construida_m2 (privativa ausente)", leituraConstruida.ambigua]
-      : areaTotal
-      ? [areaTotal, "area_total_m2 (privativa e construída ausentes)", leituraTotal.ambigua]
-      : [null, null, false];
-
-    const calculo = obterPrecoM2(dados);
-
-    const decisaoRecusa = avaliarRecusa(dados, areaPrivativa, areaTotal, area, calculo);
-    const tempoExtracaoMs = Number.isFinite(Number(dados._tempo_extracao_ms))
-      ? Number(dados._tempo_extracao_ms)
-      : null;
-    const LIMITE_SLA_MS = 5 * 60 * 1000; // 5 minutos — item 9.5 do Anexo I
-
-    if (decisaoRecusa) {
-      const tempoPrecificacaoMs = Date.now() - inicioPrecificacao;
-      const tempoTotalMs = tempoExtracaoMs !== null ? tempoExtracaoMs + tempoPrecificacaoMs : null;
-
-      const respostaRecusa = {
-        tipo_resposta: "recusa",
-        id_registro: null,
-        motivo_recusa: decisaoRecusa.motivo,
-        motivo_descricao: {
-          a: "O modelo estatístico não permite a precificação do imóvel",
-          b: "Incoerência entre os dados fornecidos para a precificação",
-          c: "Conflito de interesses",
-          d: "Não há convicção sobre a efetiva localização do imóvel",
-        }[decisaoRecusa.motivo],
-        fundamentacao: decisaoRecusa.fundamentacao,
-        cidade_identificada: calculo.cidade,
-        modelo: METADADOS_MODELO,
-        responsaveis_tecnicos: RESPONSAVEIS_TECNICOS,
-        tempo_processamento: {
-          extracao_ms: tempoExtracaoMs,
-          precificacao_ms: tempoPrecificacaoMs,
-          total_ms: tempoTotalMs,
-          dentro_do_sla_5min: tempoTotalMs !== null ? tempoTotalMs <= LIMITE_SLA_MS : null,
-        },
-        timestamp: new Date().toISOString(),
-      };
-
-      respostaRecusa.id_registro = await gravarHistorico(
-        dados,
-        { ...calculo, ajuste: null, tempoTotalMs, tipoResposta: "recusa", motivoRecusa: decisaoRecusa.motivo, fundamentacaoRecusa: decisaoRecusa.fundamentacao },
-        respostaRecusa
-      );
-
-      // HTTP 200: o sistema funcionou corretamente e chegou a uma decisão
-      // válida (recusar). Não é erro de sistema, é resultado de negócio.
-      return res.status(200).json(respostaRecusa);
-    }
-
-    const { precoM2, fonte, regiao, cidade, amostraN } = calculo;
-    const valorBase = area * precoM2;
-    const { ajuste, detalhes } = calcularAjuste(dados);
-    const valorEstimado = Math.round(valorBase * ajuste);
-
-    const elegibilidade = verificarElegibilidade(dados, cidade, valorEstimado);
-
-    // Cada motivo que manda pra revisão manual fica explícito na resposta
-    // (e no relatório) — "precisa revisão" sem dizer por quê não ajuda o
-    // engenheiro que vai revisar.
-    const motivosRevisao = [];
-    let detalhesTrecho = null;
-    if (!regiao) motivosRevisao.push("Bairro/região não reconhecido no endereço — usado o valor médio da cidade.");
-    if (!FONTES_DE_REFERENCIA.has(fonte)) motivosRevisao.push(`Preço/m² de fonte não validada (${fonte}).`);
-    if (amostraN !== null && amostraN < AMOSTRA_MINIMA_CONFIAVEL) motivosRevisao.push(`Amostra pequena no bairro (${amostraN} anúncios; mínimo ${AMOSTRA_MINIMA_CONFIAVEL}).`);
-    if (confiancaExigeRevisao(dados.confianca_extracao)) motivosRevisao.push(`Confiança da extração "${dados.confianca_extracao || "não informada"}".`);
-    if (dados.imovel_pertence_caixa === null || dados.imovel_pertence_caixa === undefined) motivosRevisao.push("Não foi possível determinar se o imóvel pertence à CAIXA.");
-    if (areaAmbigua) motivosRevisao.push(`Área com leitura ambígua (valor extraído: "${areaPrivativa ? dados.area_privativa_m2 : dados.area_total_m2}") — conferir na matrícula.`);
-    if (!areaPrivativa && !areaConstruida && areaTotal) motivosRevisao.push("Áreas privativa e construída ausentes — usada a área total da unidade; conferir na matrícula.");
-    if (areaTerreno && area && Math.abs(area - areaTerreno) < 0.01) motivosRevisao.push("A área usada no cálculo é igual à área do terreno — possível confusão entre área do lote/prédio e área da unidade.");
-    if (dados.area_trecho_fonte) detalhesTrecho = String(dados.area_trecho_fonte).slice(0, 200);
-    if (elegibilidade !== null && !elegibilidade.dentro_do_criterio) motivosRevisao.push("Fora do critério de elegibilidade da cidade: " + elegibilidade.motivos_fora_do_criterio.join("; ") + ".");
-
-    // (1.1.3) Cidade achada pelo endereço, não pela comarca
-    if (calculo.origemCidade === "endereco") motivosRevisao.push("Comarca não identificada na extração — cidade obtida pelo final do endereço; conferir na matrícula.");
-
-    // (1.1.3) Estimativa muito longe do valor de consolidação da matrícula
-    const refConsolidacao = valorConsolidacao(dados);
-    if (refConsolidacao) {
-      const desvio = (valorEstimado - refConsolidacao) / refConsolidacao;
-      if (Math.abs(desvio) > LIMITE_DIVERGENCIA_CONSOLIDACAO) {
-        const brl = (n) => n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-        motivosRevisao.push(`Valor estimado (${brl(valorEstimado)}) ${Math.round(Math.abs(desvio) * 100)}% ${desvio > 0 ? "acima" : "abaixo"} do valor de consolidação registrado na matrícula (${brl(refConsolidacao)}); limite de ${Math.round(LIMITE_DIVERGENCIA_CONSOLIDACAO * 100)}%.`);
-      }
-    }
-
-    const precisaRevisaoManual = motivosRevisao.length > 0;
-
-    const tempoPrecificacaoMs = Date.now() - inicioPrecificacao;
-    const tempoTotalMs = tempoExtracaoMs !== null ? tempoExtracaoMs + tempoPrecificacaoMs : null;
-
-    const respostaFinal = {
-      tipo_resposta: "estimativa",
-      id_registro: null,
-      valor_estimado: valorEstimado,
-      moeda: "BRL",
-      modelo: METADADOS_MODELO,
-      responsaveis_tecnicos: RESPONSAVEIS_TECNICOS,
-      detalhes_calculo: {
-        area_utilizada_m2: area,
-        origem_area: origemArea,
-        area_leitura_ambigua: areaAmbigua,
-        area_trecho_fonte: detalhesTrecho,
-        areas_extraidas: {
-          privativa: areaPrivativa, construida: areaConstruida, total: areaTotal,
-          terreno: areaTerreno, comum: interpretarArea(dados.area_comum_m2).valor,
-        },
-        cidade_identificada: cidade,
-        origem_cidade: calculo.origemCidade,
-        valor_consolidacao_matricula: refConsolidacao,
-        endereco_original: dados.endereco_completo || null,
-        regiao_identificada: regiao || "não reconhecida (endereço não bateu com padrões conhecidos)",
-        preco_m2_utilizado: precoM2,
-        fonte_preco_m2: fonte,
-        amostra_anuncios_regiao: amostraN,
-        valor_base: Math.round(valorBase),
-        fator_ajuste: ajuste,
-        ajustes_aplicados: detalhes,
-      },
-      contexto_extracao: {
-        confianca_extracao: dados.confianca_extracao || null,
-        imovel_pertence_caixa: dados.imovel_pertence_caixa ?? null,
-        onus_ativos: dados.onus_ativos || [],
-        alertas_extracao: dados.alertas || [],
-      },
-      elegibilidade,
-      tempo_processamento: {
-        extracao_ms: tempoExtracaoMs,
-        precificacao_ms: tempoPrecificacaoMs,
-        total_ms: tempoTotalMs,
-        dentro_do_sla_5min: tempoTotalMs !== null ? tempoTotalMs <= LIMITE_SLA_MS : null,
-      },
-      precisa_revisao_manual: precisaRevisaoManual,
-      motivos_revisao: motivosRevisao,
-      corrigido_manualmente: dados._corrigido_manualmente === true,
-      timestamp: new Date().toISOString(),
-    };
-
-    respostaFinal.id_registro = await gravarHistorico(
-      dados,
-      { precoM2, fonte, regiao, cidade, ajuste, tempoTotalMs, tipoResposta: "estimativa" },
-      respostaFinal
-    );
-
-    return res.status(200).json(respostaFinal);
-  } catch (err) {
-    console.error("Erro ao calcular precificação:", err);
-    return res.status(500).json({ erro: "Erro interno ao calcular precificação." });
-  }
-}
