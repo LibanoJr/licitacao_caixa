@@ -29,14 +29,19 @@ const LIMITE_DIARIO_GEMINI = process.env.LIMITE_DIARIO_GEMINI
   ? Number(process.env.LIMITE_DIARIO_GEMINI)
   : null;
 
-const SYSTEM_PROMPT = `Você é um especialista em análise de matrículas de imóveis e certidões de inteiro teor de cartórios de registro de imóveis no Brasil, atuando para a Caixa Econômica Federal em precificação de imóveis para leilão (GEHPA).
+// v1.3.0 (26/12/2026): contribuinte do IPTU, fração ideal e tempo limite.
+const VERSAO_EXTRACAO = "1.3.0";
+// Soma de todas as tentativas; menor que os 180 s do vercel.json.
+const TEMPO_MAXIMO_MS = Number(process.env.GEMINI_TEMPO_MAXIMO_MS) || 150000;
+
+const SYSTEM_PROMPT = `Você é um especialista em análise de matrículas de imóveis e certidões de inteiro teor de cartórios de registro de imóveis no Brasil, atuando na precificação de imóveis urbanos oferecidos em garantia de financiamentos da Caixa Econômica Federal (GEHPA).
 
 Os documentos são "Certidões de Inteiro Teor", contendo o histórico completo da matrícula: o registro do imóvel seguido de uma sequência de Averbações (AV-) e Registros (R-) em ordem cronológica, cada um com um código, protocolo, data e teor (incorporação, construção, instituição de condomínio, convenção, compra e venda, alienação fiduciária, cancelamento, consolidação de domínio, etc.).
 
 Leia cuidadosamente TODO o histórico de atos, na ordem em que aparecem, antes de responder. É essencial identificar corretamente:
 - Quem é o proprietário ATUAL do imóvel — o resultado final da cadeia de atos, não o proprietário original do topo do documento. Se houve compra e venda posterior, o comprador é o novo proprietário. Se houve consolidação de domínio em favor da CAIXA ECONÔMICA FEDERAL, a Caixa é a proprietária atual.
 - Ônus e gravames ATIVOS: uma alienação fiduciária ou hipoteca só é ativa se não houver, em ato posterior, um cancelamento explícito dela. Se foi cancelada, ela vai em onus_cancelados, não em onus_ativos.
-- Se o imóvel foi objeto de consolidação de domínio (retomado por inadimplência) em favor da Caixa — indicador central para leilão.
+- Se o imóvel foi objeto de consolidação de domínio (retomado por inadimplência) em favor da Caixa.
 
 Só inclua em historico_atos_relevantes os atos que mudam propriedade, criam/cancelam ônus, ou fixam valores (ignore atos puramente administrativos, como averbação de código do imóvel). Limite a 8 itens.
 
@@ -65,7 +70,7 @@ Critério para confianca_extracao (aplique com rigor — na dúvida entre dois n
 - "media": o essencial (proprietário atual, ônus ativos) está claro, mas algum campo secundário (área, endereço completo, valores) está incerto, parcialmente ilegível ou precisou ser inferido.
 - "alta": todos os campos relevantes estão claramente legíveis, sem ambiguidade e sem necessidade de inferência.
 
-Critério para imovel_pertence_caixa: só marque true ou false se o texto permitir concluir isso com segurança. Se não for possível determinar com confiança se a Caixa Econômica Federal é a proprietária atual, retorne null e explique o motivo em 'alertas' — não arrisque um chute nesse campo, ele é usado para decisão de leilão.
+Critério para imovel_pertence_caixa: true se a Caixa Econômica Federal for a PROPRIETÁRIA atual; false se o proprietário for outra pessoa, mesmo que a Caixa seja credora em alienação fiduciária ou hipoteca. Se não der para saber quem é o proprietário atual, retorne null e explique em 'alertas'.
 
 CAMPOS DE IDENTIFICAÇÃO — regras obrigatórias:
 - numero_matricula: o número do campo "matrícula" no cabeçalho ou na abertura da matrícula (ex.: "216.431"), como está no documento. NUNCA use o CNM (Código Nacional de Matrícula, no formato 000000.0.0000000-00): ele vai somente no campo cnm.
@@ -73,6 +78,16 @@ CAMPOS DE IDENTIFICAÇÃO — regras obrigatórias:
 - proprietario_atual_documento: CPF ou CNPJ do proprietário ATUAL. Se o ato que o torna proprietário disser apenas "já qualificado(a)", procure a qualificação dele em atos anteriores (por exemplo, no registro da alienação fiduciária, onde a Caixa Econômica Federal aparece com o CNPJ) e copie o número exatamente como escrito. Só use null se o número não aparecer em nenhum ponto do documento.
 - cartorio_nome: nome do cartório como está no cabeçalho ou no carimbo (ex.: "14º Oficial de Registro de Imóveis de São Paulo").
 - comarca_uf: cidade da comarca e UF no formato "Cidade/UF" (ex.: "São Paulo/SP"). Tire do cabeçalho do cartório ("Comarca de São Paulo", "Registro de Imóveis de São Paulo"). Se o documento disser "nesta Capital" e o cartório for de São Paulo, use "São Paulo/SP". Só use null se nenhum trecho do documento indicar a comarca.
+
+NÚMERO DE CONTRIBUINTE DO IPTU — aparece como "contribuinte nº", "inscrição municipal", "inscrição cadastral", "cadastro municipal" ou "lançado pelo contribuinte". Em São Paulo tem 11 dígitos, no formato 000.000.0000-0. Há dois tipos, que não podem ser confundidos:
+- numero_contribuinte: o número da PRÓPRIA UNIDADE (apartamento). Costuma vir em averbação posterior à construção. Se houver mais de um ao longo do tempo, use o mais recente. Copie como escrito.
+- contribuinte_area_maior: o número do TERRENO ou do prédio antes da individualização, indicado por "em área maior", "em maior porção" ou citado só na descrição do terreno. Se houver vários, separe por ponto e vírgula.
+- Se só existir o do terreno, numero_contribuinte é null. Na dúvida, use null e explique em alertas.
+- Contribuinte de vaga com matrícula própria não entra. NUNCA use número de matrícula, CNM, CPF, CNPJ, protocolo ou guia.
+- contribuinte_trecho_fonte: copie o trecho curto (até 200 caracteres) de onde tirou o número.
+
+FRAÇÃO IDEAL:
+- fracao_ideal: a fração ideal da unidade no terreno, copiada como escrita, mantendo o sinal de porcentagem se houver (ex.: "0,4321%", "0,004321"). Se não constar, null.
 
 CARACTERÍSTICAS DA UNIDADE — preencha SOMENTE com o que estiver escrito na matrícula. Se não estiver escrito, use null. Nunca deduza por padrão de mercado ou pelo tipo do imóvel.
 
@@ -97,6 +112,10 @@ const RESPONSE_SCHEMA = {
     data_certidao: { type: "STRING", nullable: true },
     tipo_imovel: { type: "STRING", nullable: true },
     endereco_completo: { type: "STRING", nullable: true },
+    numero_contribuinte: { type: "STRING", nullable: true },
+    contribuinte_area_maior: { type: "STRING", nullable: true },
+    contribuinte_trecho_fonte: { type: "STRING", nullable: true },
+    fracao_ideal: { type: "STRING", nullable: true },
     area_privativa_m2: { type: "STRING", nullable: true },
     area_total_m2: { type: "STRING", nullable: true },
     area_comum_m2: { type: "STRING", nullable: true },
@@ -151,14 +170,18 @@ const RESPONSE_SCHEMA = {
   },
   required: [
     "numero_matricula", "tipo_imovel", "comarca_uf", "endereco_completo",
+    "numero_contribuinte", "contribuinte_area_maior", "fracao_ideal",
     "area_privativa_m2", "imovel_pertence_caixa", "confianca_extracao"
   ]
 };
 
 async function callGeminiWithRetry(url, body, headers, maxRetries = 2) {
+  const fim = Date.now() + TEMPO_MAXIMO_MS;
   let lastResponse;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    const resta = fim - Date.now();
+    if (attempt > 0 && resta < 5000) break;
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(Math.max(1, resta)) });
     if (response.status !== 429 && response.status !== 500 && response.status !== 503) {
       return response;
     }
@@ -212,6 +235,34 @@ async function registrarChamadaGemini(sucesso) {
     `;
   } catch (err) {
     console.error('Falha ao registrar uso (não afeta a resposta):', err.message);
+  }
+}
+
+// "0,4321%" -> 0.004321 | "0,004321" -> 0.004321 | formato estranho -> null
+function fracaoDecimal(v) {
+  if (v == null || String(v).includes('/')) return null;
+  const m = String(v).match(/\d[\d.]*(?:,\d+)?/);
+  if (!m) return null;
+  let n = m[0].includes(',') ? Number(m[0].replace(/\./g, '').replace(',', '.')) : Number(m[0]);
+  if (/%|por\s+cento/i.test(String(v))) n /= 100;
+  return Number.isFinite(n) && n > 0 && n <= 1 ? n : null;
+}
+
+// Versão só com dígitos, usada para procurar em iptu_apartamentos.
+function conferirContribuinte(p) {
+  const dig = (v) => String(v ?? '').replace(/\D/g, '');
+  const unidade = dig(p.numero_contribuinte);
+  const terreno = String(p.contribuinte_area_maior ?? '').split(';').map(dig).filter(Boolean);
+  p.numero_contribuinte_limpo = null;
+  if (unidade && terreno.includes(unidade)) {
+    p.numero_contribuinte = null;
+    p.alertas.push('O contribuinte lido é o do terreno (área maior), não o da unidade.');
+  } else if (unidade.length === 11) {
+    p.numero_contribuinte_limpo = unidade;
+  } else if (unidade) {
+    p.alertas.push(`Contribuinte com ${unidade.length} dígitos (esperado: 11); não será usado na busca.`);
+  } else if (terreno.length) {
+    p.alertas.push('A matrícula traz só o contribuinte do terreno (área maior).');
   }
 }
 
@@ -313,7 +364,8 @@ export default async function handler(req, res) {
       if (v == null) return null;
       const t = String(v).replace(/[^\d,.\-]/g, '');
       if (!t) return null;
-      const n = Number(t.includes(',') ? t.replace(/\./g, '').replace(',', '.') : t);
+      const milhar = /^\d{1,3}(\.\d{3})+$/.test(t) && !(Number(t) >= 15);
+      const n = Number(t.includes(',') || milhar ? t.replace(/\./g, '').replace(',', '.') : t);
       return Number.isFinite(n) ? n : null;
     };
     parsed.alertas = Array.isArray(parsed.alertas) ? parsed.alertas : [];
@@ -323,6 +375,9 @@ export default async function handler(req, res) {
       parsed.alertas.push('Número lido como matrícula era o CNM; número da matrícula não identificado. Revisão manual.');
       parsed.confianca_extracao = 'baixa';
     }
+
+    conferirContribuinte(parsed);
+    parsed._fracao_ideal_decimal = fracaoDecimal(parsed.fracao_ideal);
 
     // Áreas: total recalculado a partir dos componentes (extração v1.2.0)
     const decs = (v) => { const m = String(v ?? '').match(/,(\d+)/); return m ? m[1].length : 0; };
@@ -396,12 +451,17 @@ export default async function handler(req, res) {
     }
 
     parsed._meta_extracao = {
+      versao_extracao: VERSAO_EXTRACAO,
       modelo_ia: modelo,
       extraido_em: new Date().toISOString(),
       commit_sha: process.env.VERCEL_GIT_COMMIT_SHA || null,
     };
     return res.status(200).json(parsed);
   } catch (error) {
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+      await registrarChamadaGemini(false);
+      return res.status(504).json({ error: 'A leitura da matrícula passou do tempo limite. Tente novamente.', codigo: 'TEMPO_ESGOTADO' });
+    }
     console.error("Falha ao processar extração:", error);
     return res.status(500).json({ error: "Falha ao processar dados: " + error.message });
   }
